@@ -52,8 +52,8 @@ CYCLE_PALETTE = [
     "#009E73",  # Bluish green
     "#CC79A7",  # Reddish purple
     "#E69F00",  # Orange
-    "#56B4E9",  # Sky blue
     "#111111",  # Black
+    "#56B4E9",  # Sky blue
     "#8B4513",  # Saddle brown
     "#6A3D9A",  # Deep purple
     "#33A02C",  # Green
@@ -170,8 +170,7 @@ def detect_columns(df: pd.DataFrame) -> dict[str, object]:
     volt_pats = [
         r"voltage|volt|电压",
         r"\bewe\b|\becell\b|\be_cell\b",
-        r"^u\s*[\(\[/]",
-        r"^v\s*[\(\[/]",
+        r"^[uve]\s*[\(\[/]",
     ]
     for pat in volt_pats:
         for c in cols:
@@ -273,8 +272,8 @@ def classify_phases(df: pd.DataFrame, col_info: dict[str, object]) -> np.ndarray
         abs_nz = np.abs(curr_ma[np.isfinite(curr_ma) & (np.abs(curr_ma) > 1e-12)])
         if len(abs_nz) > 0:
             med_i = float(np.median(abs_nz))
-            # Allow CV current taper down to 1e-4 of typical current while filtering zero-current rest
-            i_tol = min(1e-4 * med_i, 1e-5)
+            # Allow CV current taper down to 1e-3 of typical current while filtering zero/noise rest
+            i_tol = max(1e-7, 1e-3 * med_i)
 
     st_col = col_info["step_type"]
     if st_col is not None:
@@ -282,11 +281,11 @@ def classify_phases(df: pd.DataFrame, col_info: dict[str, object]) -> np.ndarray
         for idx, s in enumerate(st_vals):
             if not s:
                 continue
-            if re.search(r"rest|ocv|ocp|pause|idle|wait|静置|搁置|开路|休眠", s):
+            if re.search(r"rest|ocv|ocp|pause|idle|wait|静置|搁置|开路|休眠|^r$", s):
                 phases[idx] = "rest"
-            elif re.search(r"dchg|disch|discharge|dcd|放电|放", s):
+            elif re.search(r"dchg|disch|discharge|dcd|放电|放|^d$", s):
                 phases[idx] = "discharge"
-            elif re.search(r"chg|charge|充电|充", s):
+            elif re.search(r"chg|charge|充电|充|^c$", s):
                 phases[idx] = "charge"
 
     # Fill any unclassified rows via current sign
@@ -503,17 +502,20 @@ def render_figure(parsed: dict, req: dict, out_dir: pathlib.Path) -> tuple[pathl
         "ytick.direction": "out",
     })
 
+    n_sel = len(parsed["present_req_cycles"])
     if single_col:
-        height_cm = 10.6
+        height_cm = 11.4 if n_sel <= 6 else 12.0
+        top_m = 0.89 if n_sel <= 6 else 0.86
         fig = plt.figure(figsize=(width_cm / 2.54, height_cm / 2.54))
         # Explicit margins so SVG width is EXACTLY width_cm (no bbox_inches='tight' distortion)
-        gs = fig.add_gridspec(2, 1, left=0.17, right=0.83, top=0.90, bottom=0.09, hspace=0.36)
+        gs = fig.add_gridspec(2, 1, left=0.18, right=0.82, top=top_m, bottom=0.10, hspace=0.42)
         ax_a = fig.add_subplot(gs[0, 0])
         ax_b = fig.add_subplot(gs[1, 0])
     else:
-        height_cm = 6.6
+        height_cm = 7.2 if n_sel <= 8 else 7.6
+        top_m = 0.83 if n_sel <= 8 else 0.80
         fig = plt.figure(figsize=(width_cm / 2.54, height_cm / 2.54))
-        gs = fig.add_gridspec(1, 2, left=0.08, right=0.92, top=0.84, bottom=0.16, wspace=0.28)
+        gs = fig.add_gridspec(1, 2, left=0.09, right=0.91, top=top_m, bottom=0.18, wspace=0.30)
         ax_a = fig.add_subplot(gs[0, 0])
         ax_b = fig.add_subplot(gs[0, 1])
 
@@ -551,8 +553,8 @@ def render_figure(parsed: dict, req: dict, out_dir: pathlib.Path) -> tuple[pathl
         ax_a.set_xlim(0.0, q_max * 1.06)
         ax_a.set_ylim(v_min - 0.06 * v_span, v_max + 0.08 * v_span)
 
-    ax_a.set_xlabel(r"Specific capacity (mAh g$^{-1}$)", fontsize=6.5, labelpad=2.5)
-    ax_a.set_ylabel("Voltage (V)", fontsize=6.5, labelpad=2.5)
+    ax_a.set_xlabel(r"Specific capacity (mAh g$^{-1}$)", fontsize=6.5, labelpad=5.5)
+    ax_a.set_ylabel("Voltage (V)", fontsize=6.5, labelpad=5.0)
     ax_a.xaxis.set_major_locator(MaxNLocator(nbins=5))
     ax_a.yaxis.set_major_locator(MaxNLocator(nbins=5))
     ax_a.spines["top"].set_visible(True)
@@ -635,9 +637,9 @@ def render_figure(parsed: dict, req: dict, out_dir: pathlib.Path) -> tuple[pathl
     xpad_b = max(0.5, 0.04 * max(xmax_b - xmin_b, 1.0))
     ax_b.set_xlim(xmin_b - xpad_b, xmax_b + xpad_b)
 
-    ax_b.set_xlabel("Cycle number", fontsize=6.5, labelpad=2.5)
-    ax_b.set_ylabel("Capacity retention (%)", fontsize=6.5, color=col_ret, labelpad=2.5)
-    ax_b2.set_ylabel("Coulombic efficiency (%)", fontsize=6.5, color=col_ce, labelpad=2.5)
+    ax_b.set_xlabel("Cycle number", fontsize=6.5, labelpad=5.5)
+    ax_b.set_ylabel("Capacity retention (%)", fontsize=6.5, color=col_ret, labelpad=5.0)
+    ax_b2.set_ylabel("Coulombic efficiency (%)", fontsize=6.5, color=col_ce, labelpad=5.0)
     ax_b.tick_params(axis="y", colors=col_ret, labelsize=6.0)
     ax_b2.tick_params(axis="y", colors=col_ce, labelsize=6.0)
     ax_b.xaxis.set_major_locator(MaxNLocator(nbins=5, integer=True))
@@ -665,8 +667,8 @@ def render_figure(parsed: dict, req: dict, out_dir: pathlib.Path) -> tuple[pathl
 
     # Panel labels (a), (b) strictly within 5-7 pt and clear of legends/axes
     if single_col:
-        fig.text(0.02, 0.965, "a", fontsize=7.0, fontweight="bold", ha="left", va="top")
-        fig.text(0.02, 0.485, "b", fontsize=7.0, fontweight="bold", ha="left", va="top")
+        fig.text(0.02, 0.975, "a", fontsize=7.0, fontweight="bold", ha="left", va="top")
+        fig.text(0.02, 0.475, "b", fontsize=7.0, fontweight="bold", ha="left", va="top")
     else:
         fig.text(0.012, 0.965, "a", fontsize=7.0, fontweight="bold", ha="left", va="top")
         fig.text(0.505, 0.965, "b", fontsize=7.0, fontweight="bold", ha="left", va="top")
@@ -676,6 +678,11 @@ def render_figure(parsed: dict, req: dict, out_dir: pathlib.Path) -> tuple[pathl
     fig.savefig(out_svg, format="svg")
     fig.savefig(out_png, format="png", dpi=600)
     plt.close(fig)
+
+    # Ensure SVG font-family stays Arial even on Linux containers without Arial.ttf installed
+    svg_txt = out_svg.read_text(encoding="utf-8")
+    svg_txt = re.sub(r"font-family:\s*'DejaVu Sans'", "font-family: 'Arial'", svg_txt)
+    out_svg.write_text(svg_txt, encoding="utf-8")
     return out_svg, out_png
 
 
