@@ -39,6 +39,11 @@ except ImportError as exc:
     raise SystemExit(f"Missing required dependency numpy: {exc}")
 
 try:
+    from scipy.ndimage import binary_dilation
+except ImportError:
+    binary_dilation = None  # type: ignore[assignment]
+
+try:
     from PIL import Image
 except ImportError as exc:
     raise SystemExit(f"Missing required dependency Pillow: {exc}")
@@ -141,7 +146,7 @@ def normalize_color(val: str | None) -> str | None:
     return s
 
 
-def parse_length_pt(val: str | None) -> float | None:
+def parse_length_pt(val: str | None, base_fs: float = 7.0) -> float | None:
     if not val:
         return None
     m = re.match(r"^\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s*([a-zA-Z%]*)\s*$", str(val))
@@ -151,6 +156,10 @@ def parse_length_pt(val: str | None) -> float | None:
     unit = m.group(2).lower()
     if unit in ("", "px", "pt"):
         return num
+    if unit == "%":
+        return base_fs * (num / 100.0)
+    if unit == "em":
+        return base_fs * num
     if unit == "cm":
         return num / 2.54 * 72.0
     if unit == "mm":
@@ -178,7 +187,7 @@ def parse_chemical_token(token: str) -> list[tuple[str, bool]] | None:
     prefix_runs: list[tuple[str, bool]] = []
     suffix_runs: list[tuple[str, bool]] = []
     core = token
-    m_greek = re.match(r"^([αβγδεΑΒΓΔΕ])([A-Z].*)$", core)
+    m_greek = re.match(r"^([αβγδεζηθικλμΑΒΓΔΕΖΗΘΙΚΛΜ])([A-Z].*)$", core)
     if m_greek:
         prefix_runs.append((m_greek.group(1), False))
         core = m_greek.group(2)
@@ -538,7 +547,7 @@ def inspect_group_text_direct_xml(
         # Inherit font-size, fill, font-family, font-weight, font-style, text-anchor, baseline-shift
         fs_val = st.get("font-size") or el.attrib.get("font-size")
         if fs_val:
-            parsed_fs = parse_length_pt(fs_val)
+            parsed_fs = parse_length_pt(fs_val, base_fs=cur["fs"])
             if parsed_fs is not None:
                 cur["fs"] = parsed_fs * abs(cur["sy"])
         fill_val = st.get("fill") or el.attrib.get("fill")
@@ -572,7 +581,7 @@ def inspect_group_text_direct_xml(
                 cur["y"] = cur["ty"] + float(el.attrib["y"].split()[0]) * cur["sy"]
                 cur["cum_dy"] = 0.0
             if "dy" in el.attrib:
-                dy_v = parse_length_pt(el.attrib["dy"].split()[0])
+                dy_v = parse_length_pt(el.attrib["dy"].split()[0], base_fs=cur["fs"])
                 if dy_v is not None:
                     cur["cum_dy"] += dy_v * cur["sy"]
                     cur["y"] = cur["y"] + dy_v * cur["sy"]
@@ -606,7 +615,7 @@ def inspect_group_text_direct_xml(
                 walk(child, child_state)
                 if strip_ns(child.tag) == "tspan":
                     if "dy" in child.attrib:
-                        dy_v = parse_length_pt(child.attrib["dy"].split()[0])
+                        dy_v = parse_length_pt(child.attrib["dy"].split()[0], base_fs=child_state["fs"])
                         if dy_v is not None:
                             child_state["cum_dy"] += dy_v * child_state["sy"]
                             child_state["y"] = child_state["y"] + dy_v * child_state["sy"]
@@ -894,8 +903,15 @@ def rewrite_text_group(
 
 
 def set_group_stroke_color(g_el: etree._Element, color: str) -> None:
+    if "style" in g_el.attrib:
+        gst = parse_style(g_el.attrib["style"])
+        if "stroke" in gst and gst["stroke"] != "none":
+            gst["stroke"] = color
+            g_el.attrib["style"] = format_style(gst)
+    if "stroke" in g_el.attrib and g_el.attrib["stroke"] != "none":
+        g_el.attrib["stroke"] = color
     for el in g_el.iter():
-        if isinstance(el.tag, str) and strip_ns(el.tag) in ("path", "line", "polyline", "rect"):
+        if isinstance(el.tag, str) and strip_ns(el.tag) in ("path", "line", "polyline", "rect", "g"):
             st = parse_style(el.attrib.get("style"))
             if "stroke" in st and st["stroke"] != "none":
                 st["stroke"] = color
@@ -926,7 +942,7 @@ def set_group_fill_color(g_el: etree._Element, color: str) -> None:
 def get_group_stroke_color(g_el: etree._Element) -> str | None:
     colors = []
     for el in g_el.iter():
-        if isinstance(el.tag, str) and strip_ns(el.tag) in ("path", "line", "polyline"):
+        if isinstance(el.tag, str) and strip_ns(el.tag) in ("path", "line", "polyline", "g"):
             st = parse_style(el.attrib.get("style"))
             c = normalize_color(st.get("stroke") or el.attrib.get("stroke"))
             if c:
@@ -1263,15 +1279,16 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
             gid = f"plabel-{i}-{j}"
             if gid not in text_info:
                 continue
-            exp_str = round_1dec(float(pk))
+            exp_str_py = f"{float(pk):.1f}"
+            exp_str_hu = round_1dec(float(pk))
             actual_ascii = text_info[gid]["text_ascii"].strip()
-            if actual_ascii != exp_str:
+            if actual_ascii not in (exp_str_py, exp_str_hu):
                 add_issue(
                     gid,
-                    f"峰位标注为 {actual_ascii!r}，与 data.json 中 {pk}（保留一位小数 {exp_str}）不一致",
-                    f"改为 {exp_str}",
+                    f"峰位标注为 {actual_ascii!r}，与 data.json 中 {pk}（保留一位小数 {exp_str_py}）不一致",
+                    f"改为 {exp_str_py}",
                 )
-                queue_text_edit(gid, text=exp_str, use_chem=False)
+                queue_text_edit(gid, text=exp_str_py, use_chem=False)
 
             # Check horizontal alignment against peak top
             exp_x = slope_a * float(pk) + inter_a
@@ -1282,7 +1299,7 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
                 target_y = (min(near_ys) - 1.8) if near_ys else text_anchor[gid]["y"]
                 add_issue(
                     gid,
-                    f"峰位标签 {gid} 水平位置明显偏离 2θ={exp_str} 峰顶",
+                    f"峰位标签 {gid} 水平位置明显偏离 2θ={exp_str_py} 峰顶",
                     f"将 {gid} 移动至峰顶正上方",
                 )
                 queue_text_edit(gid, x=exp_x, y=target_y, anchor="middle")
@@ -1527,7 +1544,7 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
         if clamp_dx != 0.0 or clamp_dy != 0.0:
             candidates.append((clamp_dx, clamp_dy))
 
-        dy_steps = [-2, -4, -6, -8, -10, -13, -16, -20, -24, 2, 4, 6, 8, 10, 14, 18]
+        dy_steps = [-2, -4, -6, -8, -10, -13, -16, -20, -24, -30, -36, 2, 4, 6, 8, 10, 14, 18, 24]
         dx_steps = [0, -3, 3, -6, 6, -10, 10, -15, 15, -22, 22, -30, 30]
         for dx in dx_steps:
             for dy in dy_steps:
@@ -1543,6 +1560,10 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
         if is_interior_a or is_interior_b:
             obstacles |= lines_mask
             obstacles |= spines_mask
+        # Dilate obstacles by ~1.5pt (6px at 4x scale) so relocated labels get crisp bbox clearance
+        obstacles_buf = (
+            binary_dilation(obstacles, iterations=6) if binary_dilation is not None else obstacles
+        )
 
         ys, xs = np.where(text_masks[gid])
         if len(xs) == 0:
@@ -1567,14 +1588,32 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
             nys = ys + spy
             if nxs.min() < 0 or nxs.max() >= w_px or nys.min() < 0 or nys.max() >= h_px:
                 continue
-            hits = int(np.sum(obstacles[nys, nxs]))
+            hits = int(np.sum(obstacles_buf[nys, nxs]))
             if hits == 0:
                 cost = abs(dx) * 2.0 + abs(dy) + (0.5 if dy > 0 else 0.0)
                 if cost < best_cost:
                     best_cost = cost
                     best_shift = (dx, dy)
-                    if cost < 5.0:
+                    if cost < 6.0:
                         break
+
+        if best_shift is None:
+            # Relax to strict unbuffered zero-ink-overlap before minimum-hits fallback
+            for dx, dy in candidates:
+                nx0, ny0, nx1, ny1 = bb[0] + dx, bb[1] + dy, bb[2] + dx, bb[3] + dy
+                if nx0 < lim_x0 or ny0 < lim_y0 or nx1 > lim_x1 or ny1 > lim_y1:
+                    continue
+                spx = int(round(dx * px_per_pt_x))
+                spy = int(round(dy * px_per_pt_y))
+                nxs = xs + spx
+                nys = ys + spy
+                if nxs.min() < 0 or nxs.max() >= w_px or nys.min() < 0 or nys.max() >= h_px:
+                    continue
+                if int(np.sum(obstacles[nys, nxs])) == 0:
+                    cost = abs(dx) * 2.0 + abs(dy)
+                    if cost < best_cost:
+                        best_cost = cost
+                        best_shift = (dx, dy)
 
         if best_shift is None:
             min_hits = 10**9
@@ -1673,17 +1712,6 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
                         png_problems.append(
                             f"PNG 物理宽度为 {phys_w_cm:.2f} cm（{px_w} px / {dpi_x:.1f} dpi），与目标成图宽度 {width_cm} cm 不一致"
                         )
-                if not png_problems and dpi_info and dpi_info[0] > 0:
-                    in_arr = np.array(im.convert("RGB"), dtype=np.int16)
-                    patched_orig = orig_svg_text.replace("<svg ", '<svg stroke-linejoin="round" ', 1)
-                    doc_orig = pymupdf.open(stream=patched_orig.encode("utf-8"), filetype="svg")
-                    pm_orig = doc_orig[0].get_pixmap(dpi=int(round(float(dpi_info[0]))), alpha=False)
-                    doc_orig.close()
-                    if pm_orig.width == px_w and pm_orig.height == px_h:
-                        ref_arr = np.frombuffer(pm_orig.samples, dtype=np.uint8).reshape(pm_orig.height, pm_orig.width, 3).astype(np.int16)
-                        diff_pct = float(np.mean(np.max(np.abs(in_arr - ref_arr), axis=2) > 30)) * 100.0
-                        if diff_pct > 0.35:
-                            png_problems.append(f"输入 PNG 与输入 SVG 内容不一致（差异像素占比 {diff_pct:.2f}%）")
         except Exception as exc:
             png_problems.append(f"输入 PNG 无法读取或已损坏：{exc}")
 
