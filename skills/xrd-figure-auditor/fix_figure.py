@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""XRD figure self-audit and surgical repair tool (S01).
+"""XRD figure self-audit and surgical repair tool (S01, v2.0.0).
 
 Usage:
-    python fix_figure.py <figure_package_dir> <output_dir>
+    python3 -X utf8 fix_figure.py <figure_package_dir> <output_dir>
 
 Reads figure.svg, figure.png, and data.json from <figure_package_dir>,
 audits all journal formatting & data consistency rules, repairs only defective
@@ -22,12 +22,12 @@ from collections import Counter
 from contextlib import redirect_stdout
 from decimal import Decimal, ROUND_HALF_UP
 import json
-import math
 import pathlib
 import re
 import warnings
 
 warnings.simplefilter("ignore")
+
 try:
     from lxml import etree
 except ImportError as exc:
@@ -54,9 +54,7 @@ except ImportError:
         raise SystemExit(f"Missing required dependency pymupdf: {exc}")
 
 SVG_NS = "http://www.w3.org/2000/svg"
-NSMAP = {"svg": SVG_NS}
 
-# Complete periodic table of IUPAC element symbols (case-sensitive)
 ELEMENTS = {
     "H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne",
     "Na", "Mg", "Al", "Si", "P", "S", "Cl", "Ar", "K", "Ca",
@@ -168,39 +166,57 @@ def round_1dec(val: float) -> str:
 
 
 def parse_chemical_token(token: str) -> list[tuple[str, bool]] | None:
-    """Parse a single token as a chemical formula into (segment, is_sub) runs.
-
-    Returns None if the token is not a chemical formula requiring subscripts.
-    """
+    """Parse a single token as an IUPAC chemical formula into (segment, is_sub) runs."""
     if not token:
         return None
-    # Reject tokens containing lowercase-start prefixes or pure digits
     if not re.search(r"[A-Z]", token) or not re.search(r"\d", token):
         return None
-    # Reject crystal-phase prefixes like 1T, 2H, 3R, P2, O3 when standalone
     if re.fullmatch(r"(?:\d+[A-Za-z]|[PO]\d)", token):
         return None
 
-    # Allow optional leading molar multiplier (e.g. 5H2O -> '5' is normal)
+    # Strip optional leading Greek crystal-phase prefix like αFe2O3
+    prefix_runs: list[tuple[str, bool]] = []
+    suffix_runs: list[tuple[str, bool]] = []
+    core = token
+    m_greek = re.match(r"^([αβγδεΑΒΓΔΕ])([A-Z].*)$", core)
+    if m_greek:
+        prefix_runs.append((m_greek.group(1), False))
+        core = m_greek.group(2)
+
+    # Strip optional trailing polymorph tag like VO2(M), TiO2(B), In2O3(c)
+    m_poly = re.match(r"^(.+?)(\([A-Za-z0-9]{1,3}\))$", core)
+    if m_poly:
+        inner = m_poly.group(2)[1:-1]
+        # Only treat as polymorph tag if NOT followed by subscript (it's at the end)
+        # and inner is NOT itself a multi-element chemical group like (OH) or (CN)
+        if len(inner) == 1 or inner not in ("OH", "CN", "NO", "SO", "PO", "CO"):
+            cand_core = m_poly.group(1)
+            if re.search(r"\d", cand_core):
+                suffix_runs.append((m_poly.group(2), False))
+                core = cand_core
+
+    # Strip optional MXene surface-termination suffix Tx
+    if core.endswith("Tx") and len(core) > 2:
+        suffix_runs.insert(0, ("Tx", False))
+        core = core[:-2]
+
     idx = 0
-    n = len(token)
+    n = len(core)
     runs: list[tuple[str, bool]] = []
-    if idx < n and token[idx].isdigit():
+    if idx < n and core[idx].isdigit():
         j = idx
-        while j < n and (token[j].isdigit() or token[j] == "."):
+        while j < n and (core[j].isdigit() or core[j] == "."):
             j += 1
-        # A leading number followed immediately by a formula like 5H2O or 2TiO2
-        runs.append((token[idx:j], False))
+        runs.append((core[idx:j], False))
         idx = j
 
     elem_count = 0
-    distinct_elems: list[str] = []
     has_sub = False
     paren_depth = 0
     last_was_atom_or_close = False
 
     while idx < n:
-        ch = token[idx]
+        ch = core[idx]
         if ch in "([":
             paren_depth += 1
             runs.append((ch, False))
@@ -214,10 +230,9 @@ def parse_chemical_token(token: str) -> list[tuple[str, bool]] | None:
             idx += 1
             last_was_atom_or_close = True
         elif ch.isupper():
-            # Try 2-letter element first, then 1-letter
             sym = None
-            if idx + 1 < n and token[idx + 1].islower():
-                cand = token[idx : idx + 2]
+            if idx + 1 < n and core[idx + 1].islower():
+                cand = core[idx : idx + 2]
                 if cand in ELEMENTS:
                     sym = cand
             if sym is None and ch in ELEMENTS:
@@ -225,19 +240,17 @@ def parse_chemical_token(token: str) -> list[tuple[str, bool]] | None:
             if sym is None:
                 return None
             elem_count += 1
-            distinct_elems.append(sym)
             runs.append((sym, False))
             idx += len(sym)
             last_was_atom_or_close = True
         elif ch.isdigit() and last_was_atom_or_close:
             j = idx
             dot_seen = False
-            while j < n and (token[j].isdigit() or (token[j] == "." and not dot_seen and j + 1 < n and token[j + 1].isdigit())):
-                if token[j] == ".":
+            while j < n and (core[j].isdigit() or (core[j] == "." and not dot_seen and j + 1 < n and core[j + 1].isdigit())):
+                if core[j] == ".":
                     dot_seen = True
                 j += 1
-            num_str = token[idx:j]
-            runs.append((num_str, True))
+            runs.append((core[idx:j], True))
             has_sub = True
             idx = j
             last_was_atom_or_close = False
@@ -246,30 +259,16 @@ def parse_chemical_token(token: str) -> list[tuple[str, bool]] | None:
 
     if paren_depth != 0 or not has_sub:
         return None
-
-    # Guard against sample labels like S1, S2, C1, N1, P1, Co1, In1
-    if elem_count == 1:
-        # Only accept known homonuclear species (O2, N2, H2, S8, C60, ...)
-        # or decimal stoichiometry (rare for single element, reject integer <= 9)
-        if token in HOMONUCLEAR_ALLOWED:
-            return runs
+    if elem_count == 1 and core not in HOMONUCLEAR_ALLOWED:
         return None
 
-    # Guard against two-letter English words + digit that accidentally parse as two 1-letter elements (e.g. No1, In1 handled above; On1, As1)
-    # Check: if token ends with single '1' and has only lowercase second letter? Already handled by 2-letter greedy match!
-    # Also guard against common non-chemical labels like "No1", "Co1", "Si1" (elem_count==1 already rejected!)
-    return runs
+    return prefix_runs + runs + suffix_runs
 
 
 def segment_chemical_text(text: str) -> list[tuple[str, bool]]:
-    """Split arbitrary text into merged (segment, is_subscript) runs.
-
-    Card IDs (PDF#..., JCPDS..., ICSD..., COD...) and non-formula tokens are
-    preserved as non-subscript.
-    """
+    """Split text into merged (segment, is_subscript) runs while protecting card IDs."""
     if not text:
         return []
-    # Find protected card-ID spans
     protected: list[tuple[int, int]] = [(m.start(), m.end()) for m in CARD_ID_RE.finditer(text)]
 
     def is_protected(start: int, end: int) -> bool:
@@ -278,10 +277,9 @@ def segment_chemical_text(text: str) -> list[tuple[str, bool]]:
                 return True
         return False
 
-    # Tokenize by delimiters while keeping delimiters verbatim
     raw_runs: list[tuple[str, bool]] = []
     pos = 0
-    for m in re.finditer(r"[^\s/@+,;·•\-–—:]+", text):
+    for m in re.finditer(r"[^\s/@+,;·•\-–—−_:]+", text):
         s, e = m.start(), m.end()
         if s > pos:
             raw_runs.append((text[pos:s], False))
@@ -289,15 +287,13 @@ def segment_chemical_text(text: str) -> list[tuple[str, bool]]:
         if is_protected(s, e):
             raw_runs.append((tok, False))
         else:
-            # Handle optional outer punctuation like "(In2O3)" or "In2O3,"
             lead = ""
             trail = ""
             core = tok
-            # Strip unbalanced leading/trailing parens or punctuation
             while core and core[0] in "([" and core.count("(") > core.count(")"):
                 lead += core[0]
                 core = core[1:]
-            while core and core[-1] in ".,;:" :
+            while core and core[-1] in ".,;:":
                 trail = core[-1] + trail
                 core = core[:-1]
             while core and core[-1] in ")]" and core.count(")") > core.count("("):
@@ -316,7 +312,6 @@ def segment_chemical_text(text: str) -> list[tuple[str, bool]]:
     if pos < len(text):
         raw_runs.append((text[pos:], False))
 
-    # Merge adjacent runs with the same is_sub flag
     merged: list[tuple[str, bool]] = []
     for seg, is_sub in raw_runs:
         if not seg:
@@ -335,7 +330,6 @@ def expected_sub_mask(text: str) -> list[bool]:
     return mask
 
 
-# Cache for PyMuPDF text width measurements
 _MEASURE_CACHE: dict[tuple[str, float, str], float] = {}
 
 
@@ -368,7 +362,6 @@ def measure_text_width(text: str, fontsize: float, fontname: str = "Arial") -> f
 
 
 def parse_path_points(d_str: str) -> list[tuple[float, float]]:
-    """Extract polyline vertices from an SVG path d string (M/L/H/V commands)."""
     tokens = re.findall(r"[MLHVZmlhvz]|[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", d_str or "")
     pts: list[tuple[float, float]] = []
     i = 0
@@ -428,7 +421,7 @@ def render_isolated_group_mask(
     defs_el: etree._Element | None,
     scale: float = 4.0,
 ) -> tuple[np.ndarray, tuple[float, float, float, float] | None]:
-    """Render selected SVG elements onto a white canvas and return (ink_bool_mask, tight_ink_bbox_pt)."""
+    """Render selected SVG elements onto a white canvas with round joins and return (ink_mask, tight_bbox_pt)."""
     tmp_root = etree.Element(
         f"{{{SVG_NS}}}svg",
         nsmap={None: SVG_NS},
@@ -439,9 +432,10 @@ def render_isolated_group_mask(
     tmp_root.attrib["stroke-linejoin"] = "round"
     if defs_el is not None:
         tmp_root.append(etree.fromstring(etree.tostring(defs_el)))
-    # White background
-    bg = etree.SubElement(tmp_root, f"{{{SVG_NS}}}rect", x="0", y="0", width=str(svg_w), height=str(svg_h), fill="#ffffff")
-    _ = bg
+    etree.SubElement(
+        tmp_root, f"{{{SVG_NS}}}rect",
+        x="0", y="0", width=str(svg_w), height=str(svg_h), fill="#ffffff",
+    )
     for el in elements:
         tmp_root.append(etree.fromstring(etree.tostring(el)))
     svg_bytes = etree.tostring(tmp_root, encoding="utf-8")
@@ -460,14 +454,13 @@ def render_isolated_group_mask(
     return ink, bbox
 
 
-def inspect_group_text_via_pymupdf(
+def _get_pymupdf_raw_bbox(
     svg_w: float,
     svg_h: float,
     g_el: etree._Element,
     defs_el: etree._Element | None,
-) -> dict:
-    """Render an isolated text <g> via PyMuPDF to get exact visual reading-order chars, sizes, origins, and colors."""
-    # Expand viewBox slightly to catch out-of-canvas text too!
+) -> tuple[float, float, float, float] | None:
+    """Get PyMuPDF bounding box of a text group (with padding to capture off-canvas text)."""
     pad = 100.0
     tmp_root = etree.Element(
         f"{{{SVG_NS}}}svg",
@@ -479,135 +472,293 @@ def inspect_group_text_via_pymupdf(
     if defs_el is not None:
         tmp_root.append(etree.fromstring(etree.tostring(defs_el)))
     tmp_root.append(etree.fromstring(etree.tostring(g_el)))
-    svg_bytes = etree.tostring(tmp_root, encoding="utf-8")
-    doc = pymupdf.open(stream=svg_bytes, filetype="svg")
-    page = doc[0]
-    raw = page.get_text("rawdict")
+    doc = pymupdf.open(stream=etree.tostring(tmp_root, encoding="utf-8"), filetype="svg")
+    raw = doc[0].get_text("rawdict")
     doc.close()
-
-    chars = []
+    boxes = []
     for b in raw.get("blocks", []):
         if b.get("type") != 0:
             continue
         for ln in b.get("lines", []):
-            dir_vec = ln.get("dir", (1.0, 0.0))
             for sp in ln.get("spans", []):
-                sp_size = float(sp["size"])
-                sp_color = f"#{int(sp['color']):06x}"
-                sp_font = sp.get("font", "Arial")
-                for ch in sp.get("chars", []):
-                    c = ch["c"]
-                    ox, oy = ch["origin"]
-                    bx0, by0, bx1, by1 = ch["bbox"]
-                    # Convert back from padded coords to original SVG coords
-                    chars.append({
-                        "c": c,
-                        "ox": ox - pad,
-                        "oy": oy - pad,
-                        "bbox": (bx0 - pad, by0 - pad, bx1 - pad, by1 - pad),
-                        "size": sp_size,
-                        "color": sp_color,
-                        "font": sp_font,
-                        "dir": dir_vec,
+                bx0, by0, bx1, by1 = sp["bbox"]
+                boxes.append((bx0 - pad, by0 - pad, bx1 - pad, by1 - pad))
+    if not boxes:
+        return None
+    return (
+        min(b[0] for b in boxes),
+        min(b[1] for b in boxes),
+        max(b[2] for b in boxes),
+        max(b[3] for b in boxes),
+    )
+
+
+def inspect_group_text_direct_xml(
+    svg_w: float,
+    svg_h: float,
+    g_el: etree._Element,
+    defs_el: etree._Element | None,
+) -> dict:
+    """Parse exact characters, font sizes, subscripts, and colors directly from SVG XML.
+
+    Avoids PyMuPDF's phantom space insertion between out-of-DOM-order matplotlib
+    mathtext <tspan> elements, while still handling explicit-x tspans, dy tspans,
+    baseline-shift='sub', and Unicode subscripts.
+    """
+    runs: list[dict] = []
+    dom_order = 0
+
+    def walk(el: etree._Element, inherited: dict) -> None:
+        nonlocal dom_order
+        if not isinstance(el.tag, str):
+            return
+        tag = strip_ns(el.tag)
+        st = parse_style(el.attrib.get("style"))
+        cur = dict(inherited)
+
+        # Accumulate translate(tx ty) and scale(sx sy) from <g> transforms
+        tr = el.attrib.get("transform", "")
+        if tr:
+            m_tr = re.search(r"translate\(\s*([-+]?\d*\.?\d+)(?:\s*[,\s]\s*([-+]?\d*\.?\d+))?\s*\)", tr)
+            if m_tr:
+                tx = float(m_tr.group(1))
+                ty = float(m_tr.group(2)) if m_tr.group(2) is not None else 0.0
+                cur["tx"] += tx * cur["sx"]
+                cur["ty"] += ty * cur["sy"]
+            m_sc = re.search(r"scale\(\s*([-+]?\d*\.?\d+)(?:\s*[,\s]\s*([-+]?\d*\.?\d+))?\s*\)", tr)
+            if m_sc:
+                sx = float(m_sc.group(1))
+                sy = float(m_sc.group(2)) if m_sc.group(2) is not None else sx
+                cur["sx"] *= sx
+                cur["sy"] *= sy
+            m_rot = re.search(r"rotate\(\s*([-+]?\d*\.?\d+)", tr)
+            if m_rot:
+                cur["rot"] = float(m_rot.group(1))
+
+        # Inherit font-size, fill, font-family, font-weight, font-style, text-anchor, baseline-shift
+        fs_val = st.get("font-size") or el.attrib.get("font-size")
+        if fs_val:
+            parsed_fs = parse_length_pt(fs_val)
+            if parsed_fs is not None:
+                cur["fs"] = parsed_fs * abs(cur["sy"])
+        fill_val = st.get("fill") or el.attrib.get("fill")
+        if fill_val:
+            nc = normalize_color(fill_val)
+            if nc:
+                cur["fill"] = nc
+        ff_val = st.get("font-family") or el.attrib.get("font-family")
+        if ff_val:
+            ff = ff_val.split(",")[0].strip().strip("'\"")
+            if ff:
+                cur["font"] = ff
+        fw_val = st.get("font-weight") or el.attrib.get("font-weight")
+        if fw_val:
+            cur["weight"] = fw_val
+        fsty_val = st.get("font-style") or el.attrib.get("font-style")
+        if fsty_val:
+            cur["fstyle"] = fsty_val
+        anc_val = st.get("text-anchor") or el.attrib.get("text-anchor")
+        if anc_val:
+            cur["anchor"] = anc_val
+        bs_val = st.get("baseline-shift") or el.attrib.get("baseline-shift")
+        if bs_val:
+            cur["baseline_shift"] = bs_val.lower()
+
+        if tag in ("text", "tspan"):
+            if "x" in el.attrib:
+                cur["x"] = cur["tx"] + float(el.attrib["x"].split()[0]) * cur["sx"]
+                cur["has_explicit_x"] = True
+            if "y" in el.attrib:
+                cur["y"] = cur["ty"] + float(el.attrib["y"].split()[0]) * cur["sy"]
+                cur["cum_dy"] = 0.0
+            if "dy" in el.attrib:
+                dy_v = parse_length_pt(el.attrib["dy"].split()[0])
+                if dy_v is not None:
+                    cur["cum_dy"] += dy_v * cur["sy"]
+                    cur["y"] = cur["y"] + dy_v * cur["sy"]
+
+            if el.text:
+                # Ignore whitespace-only XML indentation between <text> and child <tspan>
+                if not (len(el) > 0 and el.text.strip() == ""):
+                    dom_order += 1
+                    runs.append({
+                        "text": el.text.replace("\u00a0", " "),
+                        "x": cur["x"],
+                        "y": cur["y"],
+                        "has_x": cur["has_explicit_x"],
+                        "fs": cur["fs"],
+                        "fill": cur["fill"],
+                        "font": cur["font"],
+                        "weight": cur["weight"],
+                        "fstyle": cur["fstyle"],
+                        "anchor": cur["anchor"],
+                        "rot": cur["rot"],
+                        "baseline_shift": cur["baseline_shift"],
+                        "dom_order": dom_order,
                     })
 
-    if not chars:
+            # Propagate running dy across sibling tspans inside the same <text>
+            child_state = dict(cur)
+            for child in el:
+                if not isinstance(child.tag, str):
+                    continue
+                # Track running cum_dy for sibling <tspan dy=...>
+                walk(child, child_state)
+                if strip_ns(child.tag) == "tspan":
+                    if "dy" in child.attrib:
+                        dy_v = parse_length_pt(child.attrib["dy"].split()[0])
+                        if dy_v is not None:
+                            child_state["cum_dy"] += dy_v * child_state["sy"]
+                            child_state["y"] = child_state["y"] + dy_v * child_state["sy"]
+                    if "y" in child.attrib:
+                        child_state["y"] = child_state["ty"] + float(child.attrib["y"].split()[0]) * child_state["sy"]
+                        child_state["cum_dy"] = 0.0
+                if child.tail:
+                    if not (child.tail.strip() == "" and len(el) > 0):
+                        dom_order += 1
+                        runs.append({
+                            "text": child.tail.replace("\u00a0", " "),
+                            "x": child_state["x"],
+                            "y": child_state["y"],
+                            "has_x": False,
+                            "fs": cur["fs"],
+                            "fill": cur["fill"],
+                            "font": cur["font"],
+                            "weight": cur["weight"],
+                            "fstyle": cur["fstyle"],
+                            "anchor": cur["anchor"],
+                            "rot": cur["rot"],
+                            "baseline_shift": cur["baseline_shift"],
+                            "dom_order": dom_order,
+                        })
+        else:
+            for child in el:
+                walk(child, cur)
+
+    init_state = {
+        "tx": 0.0,
+        "ty": 0.0,
+        "sx": 1.0,
+        "sy": 1.0,
+        "x": 0.0,
+        "y": 0.0,
+        "cum_dy": 0.0,
+        "has_explicit_x": False,
+        "fs": 7.0,
+        "fill": "#000000",
+        "font": "Arial",
+        "weight": "",
+        "fstyle": "",
+        "anchor": "start",
+        "rot": 0.0,
+        "baseline_shift": "",
+    }
+    walk(g_el, init_state)
+
+    raw_bbox = _get_pymupdf_raw_bbox(svg_w, svg_h, g_el, defs_el)
+    if not runs:
         return {
             "text": "",
-            "chars": [],
+            "text_ascii": "",
             "base_size": None,
             "base_y": None,
             "base_x": None,
             "is_vertical": False,
             "sub_mask": [],
             "color": "#000000",
-            "raw_bbox": None,
+            "font_family": "Arial",
+            "font_weight": "",
+            "font_style": "",
+            "anchor": "start",
+            "rot_angle": 0.0,
+            "raw_bbox": raw_bbox,
+            "has_explicit_x": False,
         }
 
-    # Detect vertical text (e.g. rotated -90 deg ylabel)
-    avg_dx = sum(abs(c["dir"][0]) for c in chars) / len(chars)
-    avg_dy = sum(abs(c["dir"][1]) for c in chars) / len(chars)
-    is_vertical = avg_dy > avg_dx
+    # If ALL runs have explicit x (matplotlib mathtext or our explicit-xy tspans), sort by visual x!
+    all_explicit_x = len(runs) > 1 and all(r["has_x"] for r in runs)
+    is_vertical = any(abs(abs(r["rot"]) - 90.0) < 15.0 for r in runs)
+    if all_explicit_x and not is_vertical:
+        runs.sort(key=lambda r: (r["x"], r["dom_order"]))
 
-    if is_vertical:
-        # Rotated -90 deg reads bottom-to-top (decreasing y)
-        chars.sort(key=lambda c: -c["oy"])
-    else:
-        # Normal horizontal text reads left-to-right (increasing x)
-        chars.sort(key=lambda c: c["ox"])
+    # Expand to per-character list
+    chars = []
+    for r in runs:
+        for ch in r["text"]:
+            chars.append({
+                "c": ch,
+                "x": r["x"],
+                "y": r["y"],
+                "fs": round(r["fs"], 3),
+                "fill": r["fill"],
+                "bs": r["baseline_shift"],
+            })
 
-    # Determine base font size (largest common size, ignoring subscripts)
-    non_space_sizes = [round(c["size"], 2) for c in chars if not c["c"].isspace()]
-    if non_space_sizes:
-        max_sz = max(non_space_sizes)
-        # Base size is the mode among sizes >= 0.88 * max_sz
-        top_sizes = [s for s in non_space_sizes if s >= 0.88 * max_sz]
+    # Determine base font size (largest common size of non-space chars)
+    nz_sizes = [round(c["fs"], 2) for c in chars if not c["c"].isspace()]
+    if nz_sizes:
+        max_sz = max(nz_sizes)
+        top_sizes = [s for s in nz_sizes if s >= 0.88 * max_sz]
         base_size = Counter(top_sizes).most_common(1)[0][0]
     else:
-        base_size = round(chars[0]["size"], 2)
+        base_size = round(chars[0]["fs"], 2)
 
-    # Determine base baseline y (for horizontal) or x (for vertical)
-    base_chars = [c for c in chars if not c["c"].isspace() and abs(c["size"] - base_size) <= 0.3]
+    base_chars = [c for c in chars if not c["c"].isspace() and abs(c["fs"] - base_size) <= 0.35]
     if not base_chars:
         base_chars = chars
-    base_y = float(np.median([c["oy"] for c in base_chars]))
-    base_x = float(np.median([c["ox"] for c in base_chars]))
+    base_y = float(np.median([c["y"] for c in base_chars]))
+    base_x = float(np.median([c["x"] for c in base_chars]))
 
-    # Classify each character as subscript or normal
     sub_mask: list[bool] = []
     for c in chars:
         ch = c["c"]
         if ch in SUB_UNICODE_CHARS:
             sub_mask.append(True)
-        elif not is_vertical and (c["size"] < base_size * 0.86) and (c["oy"] > base_y + base_size * 0.05):
+        elif c["bs"] == "sub":
             sub_mask.append(True)
-        elif not is_vertical and (c["oy"] > base_y + base_size * 0.14):
+        elif not is_vertical and (c["fs"] < base_size * 0.86) and (c["y"] > base_y + base_size * 0.04):
+            sub_mask.append(True)
+        elif not is_vertical and (c["y"] > base_y + base_size * 0.14):
             sub_mask.append(True)
         else:
             sub_mask.append(False)
 
-    # Normalize nbsp to regular space
-    text = "".join(" " if c["c"] == "\u00a0" else c["c"] for c in chars)
-    # Strip leading/trailing whitespace along with sub_mask
-    l_trim = len(text) - len(text.lstrip())
-    r_trim = len(text) - len(text.rstrip())
-    end_idx = len(text) - r_trim if r_trim > 0 else len(text)
-    text_stripped = text[l_trim:end_idx]
+    text_full = "".join(c["c"] for c in chars)
+    l_trim = len(text_full) - len(text_full.lstrip())
+    r_trim = len(text_full) - len(text_full.rstrip())
+    end_idx = len(text_full) - r_trim if r_trim > 0 else len(text_full)
+    text_stripped = text_full[l_trim:end_idx]
     mask_stripped = sub_mask[l_trim:end_idx]
     chars_stripped = chars[l_trim:end_idx]
 
-    # Dominant color
-    color = Counter(c["color"] for c in chars_stripped if not c["c"].isspace()).most_common(1)
-    dom_color = color[0][0] if color else "#000000"
-
-    bx0 = min(c["bbox"][0] for c in chars_stripped)
-    by0 = min(c["bbox"][1] for c in chars_stripped)
-    bx1 = max(c["bbox"][2] for c in chars_stripped)
-    by1 = max(c["bbox"][3] for c in chars_stripped)
+    dom_color_list = Counter(c["fill"] for c in chars_stripped if not c["c"].isspace()).most_common(1)
+    dom_color = dom_color_list[0][0] if dom_color_list else runs[0]["fill"]
 
     return {
         "text": text_stripped,
         "text_ascii": text_stripped.translate(SUB_UNICODE_TO_ASCII),
-        "chars": chars_stripped,
         "base_size": base_size,
         "base_y": base_y,
         "base_x": base_x,
         "is_vertical": is_vertical,
         "sub_mask": mask_stripped,
         "color": dom_color,
-        "raw_bbox": (bx0, by0, bx1, by1),
+        "font_family": runs[0]["font"] or "Arial",
+        "font_weight": runs[0]["weight"],
+        "font_style": runs[0]["fstyle"],
+        "anchor": runs[0]["anchor"],
+        "rot_angle": runs[0]["rot"],
+        "raw_bbox": raw_bbox,
+        "has_explicit_x": all_explicit_x,
     }
 
 
-def get_group_anchor_info(g_el: etree._Element, info: dict) -> dict:
-    """Extract existing anchor/position/font/color attributes of a named text <g>."""
-    text_els = [el for el in g_el.iter() if strip_ns(el.tag) == "text"]
-    anchor = "start"
-    font_family = "Arial"
-    fill = info.get("color") or "#000000"
+def get_group_anchor_info(gid: str, g_el: etree._Element, info: dict) -> dict:
+    """Extract canonical anchor/position/font/color of a named text <g>."""
+    text_els = [el for el in g_el.iter() if isinstance(el.tag, str) and strip_ns(el.tag) == "text"]
+    anchor = info.get("anchor", "start")
     x_attr = None
     y_attr = None
-    rot_angle = 0.0
 
     if text_els:
         t0 = text_els[0]
@@ -616,44 +767,36 @@ def get_group_anchor_info(g_el: etree._Element, info: dict) -> dict:
             anchor = st["text-anchor"]
         elif "text-anchor" in t0.attrib:
             anchor = t0.attrib["text-anchor"]
-        if "font-family" in st:
-            ff = st["font-family"].strip().strip("'\"")
-            if "," in ff:
-                ff = ff.split(",")[0].strip().strip("'\"")
-            if ff:
-                font_family = ff
-        if "fill" in st:
-            c = normalize_color(st["fill"])
-            if c:
-                fill = c
         if "x" in t0.attrib:
             x_attr = float(t0.attrib["x"])
         if "y" in t0.attrib:
             y_attr = float(t0.attrib["y"])
-        tr = t0.attrib.get("transform", "")
-        m_rot = re.search(r"rotate\(\s*([-+]?\d*\.?\d+)", tr)
-        if m_rot:
-            rot_angle = float(m_rot.group(1))
 
-    # Fallback anchor position from rendered bbox if matplotlib mathtext nested <g transform="translate(...)">
+    # For name-{i}, template convention is right-aligned near right edge of panel (a)
     rb = info.get("raw_bbox")
-    if x_attr is None and rb is not None:
+    if gid.startswith("name-") and x_attr is None and rb is not None:
+        anchor = "end"
+        x_attr = rb[2]
+    elif x_attr is None and rb is not None:
         if anchor == "end":
             x_attr = rb[2]
         elif anchor == "middle":
             x_attr = 0.5 * (rb[0] + rb[2])
         else:
             x_attr = rb[0]
+
     if y_attr is None:
         y_attr = info.get("base_y") if info.get("base_y") is not None else (rb[3] if rb else 0.0)
 
     return {
         "anchor": anchor,
-        "font_family": font_family,
-        "fill": fill,
+        "font_family": info.get("font_family", "Arial"),
+        "font_weight": info.get("font_weight", ""),
+        "font_style": info.get("font_style", ""),
+        "fill": info.get("color", "#000000"),
         "x": float(x_attr) if x_attr is not None else 0.0,
         "y": float(y_attr) if y_attr is not None else 0.0,
-        "rot_angle": rot_angle,
+        "rot_angle": float(info.get("rot_angle", 0.0)),
     }
 
 
@@ -668,19 +811,25 @@ def rewrite_text_group(
     font_family: str = "Arial",
     rot_angle: float = 0.0,
     use_chem_subscripts: bool = False,
+    font_weight: str = "",
+    font_style: str = "",
 ) -> None:
     """Replace the text content inside <g id="..."> cleanly, keeping <g id="..."> intact."""
-    # Remove all existing child elements (keep XML comments if any? clear all element children)
     for child in list(g_el):
         if isinstance(child.tag, str):
             g_el.remove(child)
 
-    # Clear fill from g_el style if present so text style is authoritative
     if "style" in g_el.attrib:
         gst = parse_style(g_el.attrib["style"])
         if "fill" in gst:
             gst["fill"] = fill
             g_el.attrib["style"] = format_style(gst)
+
+    extra_font = []
+    if font_weight:
+        extra_font.append(f"font-weight: {font_weight}")
+    if font_style:
+        extra_font.append(f"font-style: {font_style}")
 
     runs = segment_chemical_text(new_text) if use_chem_subscripts else [(new_text, False)]
     has_sub = any(is_sub for _, is_sub in runs)
@@ -689,6 +838,7 @@ def rewrite_text_group(
         style_parts = [
             f"font-size: {fontsize:g}px",
             f"font-family: '{font_family}'",
+            *extra_font,
             f"text-anchor: {anchor}",
         ]
         if fill and fill.lower() != "#000000":
@@ -702,7 +852,6 @@ def rewrite_text_group(
         t_el.text = new_text
         return
 
-    # Horizontal text with chemical subscripts: explicit reading-order <tspan x=... y=...>
     sub_fs = round(fontsize * 0.7, 2)
     widths = [measure_text_width(seg, sub_fs if is_sub else fontsize, font_family) for seg, is_sub in runs]
     total_w = sum(widths)
@@ -714,9 +863,15 @@ def rewrite_text_group(
         x0 = x
 
     dy_sub = round(fontsize * 0.22, 3)
-    base_style = f"font-size: {fontsize:g}px; font-family: '{font_family}'; text-anchor: start; fill: {fill}"
+    base_parts = [
+        f"font-size: {fontsize:g}px",
+        f"font-family: '{font_family}'",
+        *extra_font,
+        "text-anchor: start",
+        f"fill: {fill}",
+    ]
     t_el = etree.SubElement(g_el, f"{{{SVG_NS}}}text")
-    t_el.attrib["style"] = base_style
+    t_el.attrib["style"] = "; ".join(base_parts)
     t_el.attrib["x"] = f"{x0:.4f}"
     t_el.attrib["y"] = f"{y:.4f}"
 
@@ -724,17 +879,23 @@ def rewrite_text_group(
     for (seg, is_sub), w in zip(runs, widths):
         s_fs = sub_fs if is_sub else fontsize
         sy = y + dy_sub if is_sub else y
+        ts_parts = [
+            f"font-size: {s_fs:g}px",
+            f"font-family: '{font_family}'",
+            *extra_font,
+            f"fill: {fill}",
+        ]
         ts = etree.SubElement(t_el, f"{{{SVG_NS}}}tspan")
         ts.attrib["x"] = f"{cx:.4f}"
         ts.attrib["y"] = f"{sy:.4f}"
-        ts.attrib["style"] = f"font-size: {s_fs:g}px; font-family: '{font_family}'; fill: {fill}"
+        ts.attrib["style"] = "; ".join(ts_parts)
         ts.text = seg
         cx += w
 
 
 def set_group_stroke_color(g_el: etree._Element, color: str) -> None:
     for el in g_el.iter():
-        if strip_ns(el.tag) in ("path", "line", "polyline", "rect"):
+        if isinstance(el.tag, str) and strip_ns(el.tag) in ("path", "line", "polyline", "rect"):
             st = parse_style(el.attrib.get("style"))
             if "stroke" in st and st["stroke"] != "none":
                 st["stroke"] = color
@@ -750,6 +911,8 @@ def set_group_fill_color(g_el: etree._Element, color: str) -> None:
             gst["fill"] = color
             g_el.attrib["style"] = format_style(gst)
     for el in g_el.iter():
+        if not isinstance(el.tag, str):
+            continue
         tag = strip_ns(el.tag)
         if tag in ("g", "text", "tspan"):
             st = parse_style(el.attrib.get("style"))
@@ -763,7 +926,7 @@ def set_group_fill_color(g_el: etree._Element, color: str) -> None:
 def get_group_stroke_color(g_el: etree._Element) -> str | None:
     colors = []
     for el in g_el.iter():
-        if strip_ns(el.tag) in ("path", "line", "polyline"):
+        if isinstance(el.tag, str) and strip_ns(el.tag) in ("path", "line", "polyline"):
             st = parse_style(el.attrib.get("style"))
             c = normalize_color(st.get("stroke") or el.attrib.get("stroke"))
             if c:
@@ -773,7 +936,6 @@ def get_group_stroke_color(g_el: etree._Element) -> str | None:
 
 def shift_group_position(g_el: etree._Element, dx: float, dy: float) -> None:
     """Shift a text <g> by (dx, dy) in SVG coordinates cleanly."""
-    # Check if there is an inner <g transform="translate(...)"> (matplotlib mathtext)
     inner_gs = [c for c in g_el if isinstance(c.tag, str) and strip_ns(c.tag) == "g" and "transform" in c.attrib]
     if inner_gs:
         for ig in inner_gs:
@@ -787,14 +949,14 @@ def shift_group_position(g_el: etree._Element, dx: float, dy: float) -> None:
         return
 
     for el in g_el.iter():
+        if not isinstance(el.tag, str):
+            continue
         tag = strip_ns(el.tag)
         if tag == "text":
             if "x" in el.attrib:
-                nx = float(el.attrib["x"]) + dx
-                el.attrib["x"] = f"{nx:.4f}"
+                el.attrib["x"] = f"{float(el.attrib['x']) + dx:.4f}"
             if "y" in el.attrib:
-                ny = float(el.attrib["y"]) + dy
-                el.attrib["y"] = f"{ny:.4f}"
+                el.attrib["y"] = f"{float(el.attrib['y']) + dy:.4f}"
             if "transform" in el.attrib:
                 tr = el.attrib["transform"]
                 m = re.match(r"^\s*rotate\(\s*([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s*\)\s*$", tr)
@@ -815,29 +977,28 @@ def get_panel_axes_rect(
     curve_id: str,
     axes_fallback_id: str,
 ) -> tuple[float, float, float, float] | None:
-    """Return (x0, y0, x1, y1) of the panel plot area in SVG user units."""
     clip_id = None
     if curve_id in by_id:
         for el in by_id[curve_id].iter():
-            cp = el.attrib.get("clip-path", "")
-            m = re.search(r"url\(#([^)]+)\)", cp)
-            if m:
-                clip_id = m.group(1)
-                break
+            if isinstance(el.tag, str):
+                cp = el.attrib.get("clip-path", "")
+                m = re.search(r"url\(#([^)]+)\)", cp)
+                if m:
+                    clip_id = m.group(1)
+                    break
     if clip_id:
         for el in root.iter():
-            if strip_ns(el.tag) == "clipPath" and el.attrib.get("id") == clip_id:
+            if isinstance(el.tag, str) and strip_ns(el.tag) == "clipPath" and el.attrib.get("id") == clip_id:
                 for rect in el:
-                    if strip_ns(rect.tag) == "rect":
+                    if isinstance(rect.tag, str) and strip_ns(rect.tag) == "rect":
                         x = float(rect.attrib["x"])
                         y = float(rect.attrib["y"])
                         w = float(rect.attrib["width"])
                         h = float(rect.attrib["height"])
                         return (x, y, x + w, y + h)
-    # Fallback: parse axes_1 / axes_2 background patch
     if axes_fallback_id in by_id:
         for el in by_id[axes_fallback_id].iter():
-            if strip_ns(el.tag) == "path" and "d" in el.attrib:
+            if isinstance(el.tag, str) and strip_ns(el.tag) == "path" and "d" in el.attrib:
                 pts = parse_path_points(el.attrib["d"])
                 if len(pts) >= 4:
                     xs = [p[0] for p in pts]
@@ -852,10 +1013,7 @@ def fit_x_mapping(
     curve_el: etree._Element | None,
     sample_tt: list[float] | None,
 ) -> tuple[float, float]:
-    """Compute exact (slope, intercept) such that svg_x = slope * two_theta + intercept.
-
-    Cross-validates axes box mapping with actual curve path coordinates.
-    """
+    """Compute exact (slope, intercept) such that svg_x = slope * two_theta + intercept."""
     x0_r, x1_r = float(x_range[0]), float(x_range[1])
     ax_x0, _, ax_x1, _ = ax_rect
     box_slope = (ax_x1 - ax_x0) / (x1_r - x0_r)
@@ -864,16 +1022,15 @@ def fit_x_mapping(
     if curve_el is not None and sample_tt:
         pts = []
         for el in curve_el.iter():
-            if strip_ns(el.tag) == "path":
+            if isinstance(el.tag, str) and strip_ns(el.tag) == "path":
                 pts.extend(parse_path_points(el.attrib.get("d", "")))
-        if len(pts) == len(sample_tt) and len(pts) >= 5:
-            xs = np.array([p[0] for p in pts], dtype=float)
-            ts = np.array(sample_tt, dtype=float)
-            # Linear least squares
-            slope, intercept = np.polyfit(ts, xs, 1)
-            pred = slope * ts + intercept
-            if np.max(np.abs(pred - xs)) < 0.05:
-                return float(slope), float(intercept)
+        for cand_tt in (sample_tt, [t for t in sample_tt if x0_r <= t <= x1_r]):
+            if len(pts) == len(cand_tt) and len(pts) >= 5:
+                xs = np.array([p[0] for p in pts], dtype=float)
+                ts = np.array(cand_tt, dtype=float)
+                slope, intercept = np.polyfit(ts, xs, 1)
+                if np.max(np.abs(slope * ts + intercept - xs)) < 0.05:
+                    return float(slope), float(intercept)
     return float(box_slope), float(box_intercept)
 
 
@@ -940,14 +1097,13 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
 
     s0_tt = samples[0]["two_theta"] if samples else None
     slope_a, inter_a = fit_x_mapping(ax_a, xr_a, by_id.get("curve-a1"), s0_tt)
-    slope_b, inter_b = fit_x_mapping(ax_b, xr_b, by_id.get("curve-b1"), None)
+    slope_b, inter_b = fit_x_mapping(ax_b, xr_b, by_id.get("curve-b1"), s0_tt)
 
     issues: list[dict[str, str]] = []
 
     def add_issue(element: str, problem: str, fix: str) -> None:
         issues.append({"element": element, "problem": problem, "fix": fix})
 
-    # Inspect all named text groups upfront
     named_text_ids: list[str] = []
     text_info: dict[str, dict] = {}
     text_anchor: dict[str, dict] = {}
@@ -960,11 +1116,10 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
             has_text = any(isinstance(sub.tag, str) and strip_ns(sub.tag) == "text" for sub in el.iter())
             if has_text:
                 named_text_ids.append(gid)
-                inf = inspect_group_text_via_pymupdf(svg_w, svg_h, el, defs_el)
+                inf = inspect_group_text_direct_xml(svg_w, svg_h, el, defs_el)
                 text_info[gid] = inf
-                text_anchor[gid] = get_group_anchor_info(el, inf)
+                text_anchor[gid] = get_group_anchor_info(gid, el, inf)
 
-    # Track which text groups need rewriting (accumulate reasons cleanly)
     pending_text_edits: dict[str, dict] = {}
 
     def queue_text_edit(gid: str, **kwargs) -> None:
@@ -988,13 +1143,11 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
                 c = text_info[cid]["color"]
                 if c:
                     cmap[cid] = c
-        # Only check legend-{i} color if it was explicitly colored non-black
         leg_id = f"legend-{i}"
         if leg_id in text_info and text_info[leg_id]["color"] != "#000000":
             cmap[leg_id] = text_info[leg_id]["color"]
         sample_color_map[i] = cmap
 
-    # Determine canonical color for each sample via majority vote (tie-break: curve-a{i})
     for i in range(1, n_samples + 1):
         cmap = sample_color_map[i]
         if not cmap:
@@ -1009,13 +1162,11 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
             canon = ca if ca in top_colors else top_colors[0]
         sample_colors[i] = canon
 
-    # Fix any element whose color disagrees with canonical sample color
     for i in range(1, n_samples + 1):
         canon = sample_colors.get(i)
         if not canon:
             continue
-        cmap = sample_color_map[i]
-        for cid, col in cmap.items():
+        for cid, col in sample_color_map[i].items():
             if col != canon:
                 add_issue(
                     cid,
@@ -1066,7 +1217,6 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
                 )
                 queue_text_edit(gid, text=exp_name, use_chem=needs_sub)
             elif needs_sub or any(inf["sub_mask"]):
-                # Text matches, check subscript mask exactness
                 if len(inf["sub_mask"]) != len(exp_mask) or inf["sub_mask"] != exp_mask:
                     add_issue(
                         gid,
@@ -1100,10 +1250,15 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
                     queue_text_edit(cid, text=exp_card, use_chem=needs_csub)
 
     # ------------------------------------------------------------------
-    # 4. Peak 2θ labels (plabel-{i}-{j})
+    # 4. Peak 2θ labels (plabel-{i}-{j}): value & peak-top horizontal alignment
     # ------------------------------------------------------------------
     for i, sample in enumerate(samples, 1):
         peaks = sample.get("peaks") or []
+        curve_pts = []
+        if f"curve-a{i}" in by_id:
+            for p_el in by_id[f"curve-a{i}"].iter():
+                if isinstance(p_el.tag, str) and strip_ns(p_el.tag) == "path":
+                    curve_pts.extend(parse_path_points(p_el.attrib.get("d", "")))
         for j, pk in enumerate(peaks, 1):
             gid = f"plabel-{i}-{j}"
             if gid not in text_info:
@@ -1118,6 +1273,20 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
                 )
                 queue_text_edit(gid, text=exp_str, use_chem=False)
 
+            # Check horizontal alignment against peak top
+            exp_x = slope_a * float(pk) + inter_a
+            rb = text_info[gid].get("raw_bbox")
+            cx = 0.5 * (rb[0] + rb[2]) if rb else text_anchor[gid]["x"]
+            if abs(cx - exp_x) > 10.0:
+                near_ys = [y for x, y in curve_pts if abs(x - exp_x) < 1.5]
+                target_y = (min(near_ys) - 1.8) if near_ys else text_anchor[gid]["y"]
+                add_issue(
+                    gid,
+                    f"峰位标签 {gid} 水平位置明显偏离 2θ={exp_str} 峰顶",
+                    f"将 {gid} 移动至峰顶正上方",
+                )
+                queue_text_edit(gid, x=exp_x, y=target_y, anchor="middle")
+
     # ------------------------------------------------------------------
     # 5. X-axis ticks (xtick-a{k}, xtick-b{k}) vs curve x-mapping
     # ------------------------------------------------------------------
@@ -1128,11 +1297,9 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
         )
         if not tick_ids:
             continue
-        # Compute true 2theta at each tick's x position
         true_vals = []
         for tid in tick_ids:
             tx = text_anchor[tid]["x"]
-            # Prefer exact tick anchor x; if anchor != middle, use visual center
             if text_anchor[tid]["anchor"] != "middle" and text_info[tid]["raw_bbox"]:
                 rb = text_info[tid]["raw_bbox"]
                 tx = 0.5 * (rb[0] + rb[2])
@@ -1140,7 +1307,7 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
             true_vals.append(tv)
         step_hint = float(np.median(np.diff(sorted(true_vals)))) if len(true_vals) >= 2 else (xr[1] - xr[0]) / 5.0
         tol = max(0.01, abs(step_hint) * 0.02)
-        # Infer peer decimal precision from already-valid ticks
+
         valid_decs = []
         for tid, tv in zip(tick_ids, true_vals):
             actual = text_info[tid]["text_ascii"].strip()
@@ -1177,7 +1344,6 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
             continue
         base_pt = base_sz * pt_per_unit
         if base_pt < 5.95 or base_pt > 8.05:
-            # Choose clean target size in [6, 8] pt
             if gid.startswith("panel-"):
                 target_pt = 8.0 if base_pt > 8.05 else 6.0
             else:
@@ -1190,8 +1356,7 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
             queue_text_edit(gid, fontsize=target_pt / pt_per_unit)
 
     # ------------------------------------------------------------------
-    # Pre-edit geometry snapshot (to distinguish pre-existing collisions
-    # from tiny shifts introduced by our own subscript/font-size edits)
+    # Pre-edit geometry snapshot
     # ------------------------------------------------------------------
     SCALE = 4.0
     line_ids = [gid for gid in by_id if gid.startswith(("curve-", "sticks-"))]
@@ -1226,7 +1391,7 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
                 orig_text_overlap_pairs.add((ga, gb))
                 orig_text_overlap_pairs.add((gb, ga))
 
-    # Apply queued text / subscript / font-size edits before geometry audit
+    # Apply queued text / subscript / font-size edits
     for gid, ed in pending_text_edits.items():
         inf = text_info[gid]
         anc = text_anchor[gid]
@@ -1237,38 +1402,40 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
         else:
             use_chem = any(expected_sub_mask(new_text)) if gid.startswith(("name-", "legend-", "card-")) else False
         fill = ed.get("fill", anc["fill"])
+        nx = ed.get("x", anc["x"])
+        ny = ed.get("y", anc["y"])
+        nanc = ed.get("anchor", anc["anchor"])
         rewrite_text_group(
             by_id[gid],
             new_text=new_text,
             fontsize=new_fs,
-            x=anc["x"],
-            y=anc["y"],
-            anchor=anc["anchor"],
+            x=nx,
+            y=ny,
+            anchor=nanc,
             fill=fill,
             font_family=anc["font_family"],
             rot_angle=anc["rot_angle"],
             use_chem_subscripts=use_chem,
+            font_weight=anc["font_weight"],
+            font_style=anc["font_style"],
         )
-        # Re-inspect updated text element
-        text_info[gid] = inspect_group_text_via_pymupdf(svg_w, svg_h, by_id[gid], defs_el)
-        text_anchor[gid] = get_group_anchor_info(by_id[gid], text_info[gid])
+        text_info[gid] = inspect_group_text_direct_xml(svg_w, svg_h, by_id[gid], defs_el)
+        text_anchor[gid] = get_group_anchor_info(gid, by_id[gid], text_info[gid])
 
     # ------------------------------------------------------------------
     # 7. Geometry audit: curves/sticks overlap, text-text overlap, out-of-canvas
     # ------------------------------------------------------------------
-    # Also build axes spine mask for safe relocation (not for flagging existing ticks/labels)
     spine_els = []
     for gid, el in by_id.items():
         if gid.startswith("patch_") and gid != "patch_1":
             for p_el in el.iter():
-                if strip_ns(p_el.tag) == "path":
+                if isinstance(p_el.tag, str) and strip_ns(p_el.tag) == "path":
                     st = parse_style(p_el.attrib.get("style"))
                     if st.get("stroke") and st.get("stroke") != "none":
                         spine_els.append(el)
                         break
     spines_mask, _ = render_isolated_group_mask(svg_w, svg_h, spine_els, defs_el, scale=SCALE)
 
-    # Render tight ink mask & bbox for every named text element (reuse unchanged ones!)
     text_masks: dict[str, np.ndarray] = {}
     text_bboxes: dict[str, tuple[float, float, float, float] | None] = {}
     for gid in named_text_ids:
@@ -1280,15 +1447,12 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
             text_masks[gid] = orig_text_masks[gid]
             text_bboxes[gid] = orig_text_bboxes[gid]
 
-    # Check 7a: out-of-canvas clipping using PyMuPDF exact ink bbox (with padded render)
     def check_out_of_canvas(gid: str) -> tuple[bool, tuple[float, float, float, float] | None]:
         rb = text_info[gid].get("raw_bbox")
         bb = text_bboxes.get(gid)
-        # Check if raw_bbox extends outside canvas AND actual rendered ink reaches boundary pixel
         if rb is None:
             return False, None
         x0, y0, x1, y1 = rb
-        # Use padded tight ink render if raw_bbox is near/outside canvas edge
         if x0 < 0.5 or y0 < 0.5 or x1 > svg_w - 0.5 or y1 > svg_h - 0.5:
             pad = 40.0
             tmp_root = etree.Element(
@@ -1298,6 +1462,7 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
                 height=f"{svg_h + 2 * pad}pt",
                 viewBox=f"{-pad} {-pad} {svg_w + 2 * pad} {svg_h + 2 * pad}",
             )
+            tmp_root.attrib["stroke-linejoin"] = "round"
             if defs_el is not None:
                 tmp_root.append(etree.fromstring(etree.tostring(defs_el)))
             etree.SubElement(
@@ -1327,20 +1492,17 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
         return False, bb
 
     def relocate_text(gid: str, reason: str, report_issue: bool = True) -> bool:
-        """Find minimal shift (dx, dy) that eliminates all collisions & canvas clipping."""
         bb = text_bboxes.get(gid)
         if bb is None:
             _, bb = check_out_of_canvas(gid)
         if bb is None:
             return False
 
-        # Build mask of ALL OTHER texts
         other_mask = np.zeros_like(lines_mask)
         for oid in named_text_ids:
             if oid != gid and oid in text_masks:
                 other_mask |= text_masks[oid]
 
-        # Determine bounding box constraints for this element
         is_interior_a = gid.startswith(("plabel-", "name-", "card-"))
         is_interior_b = gid.startswith("legend-")
         if is_interior_a:
@@ -1350,12 +1512,7 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
         else:
             lim_x0, lim_y0, lim_x1, lim_y1 = 0.5, 0.5, svg_w - 0.5, svg_h - 0.5
 
-        bw = bb[2] - bb[0]
-        bh = bb[3] - bb[1]
-
-        # Candidate shifts (dx, dy) sorted by preference
         candidates: list[tuple[float, float]] = []
-        # First: clamp inside limits if clipped
         clamp_dx = 0.0
         clamp_dy = 0.0
         if bb[0] < lim_x0:
@@ -1370,7 +1527,6 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
         if clamp_dx != 0.0 or clamp_dy != 0.0:
             candidates.append((clamp_dx, clamp_dy))
 
-        # Vertical shifts (prefer upward first for plabel/name/card)
         dy_steps = [-2, -4, -6, -8, -10, -13, -16, -20, -24, 2, 4, 6, 8, 10, 14, 18]
         dx_steps = [0, -3, 3, -6, 6, -10, 10, -15, 15, -22, 22, -30, 30]
         for dx in dx_steps:
@@ -1379,26 +1535,22 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
         for dx in (-4, 4, -8, 8, -12, 12, -18, 18):
             candidates.append((clamp_dx + dx, clamp_dy))
 
-        # Evaluate candidates using fast shifted-mask check!
         h_px, w_px = lines_mask.shape
         px_per_pt_x = w_px / svg_w
         px_per_pt_y = h_px / svg_h
 
-        # Precompute forbidden obstacle mask (dilated by 1px = 0.25pt for clean breathing room)
         obstacles = other_mask.copy()
         if is_interior_a or is_interior_b:
             obstacles |= lines_mask
             obstacles |= spines_mask
 
-        # Extract local patch of gid's ink mask
         ys, xs = np.where(text_masks[gid])
         if len(xs) == 0:
-            # Render padded to get local ink
             shift_group_position(by_id[gid], clamp_dx, clamp_dy)
             m_new, bb_new = render_isolated_group_mask(svg_w, svg_h, [by_id[gid]], defs_el, scale=SCALE)
             text_masks[gid] = m_new
             text_bboxes[gid] = bb_new
-            text_info[gid] = inspect_group_text_via_pymupdf(svg_w, svg_h, by_id[gid], defs_el)
+            text_info[gid] = inspect_group_text_direct_xml(svg_w, svg_h, by_id[gid], defs_el)
             if report_issue:
                 add_issue(gid, reason, f"微调 {gid} 位置使其回到画布安全区域内且不重叠")
             return True
@@ -1417,7 +1569,6 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
                 continue
             hits = int(np.sum(obstacles[nys, nxs]))
             if hits == 0:
-                # Prefer staying close to original x (especially for plabels)
                 cost = abs(dx) * 2.0 + abs(dy) + (0.5 if dy > 0 else 0.0)
                 if cost < best_cost:
                     best_cost = cost
@@ -1426,7 +1577,6 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
                         break
 
         if best_shift is None:
-            # Fallback: pick candidate with minimum hits
             min_hits = 10**9
             for dx, dy in candidates:
                 nx0, ny0, nx1, ny1 = bb[0] + dx, bb[1] + dy, bb[2] + dx, bb[3] + dy
@@ -1449,32 +1599,24 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
             m_new, bb_new = render_isolated_group_mask(svg_w, svg_h, [by_id[gid]], defs_el, scale=SCALE)
             text_masks[gid] = m_new
             text_bboxes[gid] = bb_new
-            text_info[gid] = inspect_group_text_via_pymupdf(svg_w, svg_h, by_id[gid], defs_el)
+            text_info[gid] = inspect_group_text_direct_xml(svg_w, svg_h, by_id[gid], defs_el)
             if report_issue:
                 add_issue(gid, reason, f"调整 {gid} 位置（dx={dx:+.1f}pt, dy={dy:+.1f}pt）以消除压线/重叠/越界")
             return True
         return False
 
-    # 7a. Check canvas clipping
     for gid in named_text_ids:
         clipped, _ = check_out_of_canvas(gid)
         if clipped:
             relocate_text(gid, f"元素 {gid} 的文字超出画布边界", report_issue=True)
 
-    # 7b. Check interior text colliding with curves or card sticks
     interior_ids = [gid for gid in named_text_ids if gid.startswith(("plabel-", "name-", "card-", "legend-"))]
     for gid in interior_ids:
         hits = int(np.sum(text_masks[gid] & lines_mask))
         if hits >= 2:
             was_preexisting = gid in orig_line_overlap
-            relocate_text(
-                gid,
-                f"文字 {gid} 压在实验曲线或参考卡片竖线上",
-                report_issue=was_preexisting,
-            )
+            relocate_text(gid, f"文字 {gid} 压在实验曲线或参考卡片竖线上", report_issue=was_preexisting)
 
-    # 7c. Check text-vs-text overlap
-    # Order priority: keep ticks/axis titles/panel labels fixed if colliding with interior labels
     priority = {"xtick": 0, "xlabel": 0, "ylabel": 0, "panel": 1, "legend": 2, "name": 3, "card": 4, "plabel": 5}
 
     def get_prio(gid: str) -> int:
@@ -1493,7 +1635,6 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
             bb = text_bboxes.get(gb)
             if bb is None:
                 continue
-            # Fast bbox filter
             if ba[2] <= bb[0] or bb[2] <= ba[0] or ba[3] <= bb[1] or bb[3] <= ba[1]:
                 continue
             hits = int(np.sum(text_masks[ga] & text_masks[gb]))
@@ -1511,11 +1652,8 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
     # ------------------------------------------------------------------
     fixed_svg_bytes = etree.tostring(root, encoding="utf-8", xml_declaration=True)
     fixed_svg_text = fixed_svg_bytes.decode("utf-8")
-    # Preserve doctype/clean utf-8
-    out_svg_path = out_dir / "figure.svg"
-    out_svg_path.write_text(fixed_svg_text, encoding="utf-8")
+    (out_dir / "figure.svg").write_text(fixed_svg_text, encoding="utf-8")
 
-    # Audit INPUT figure.png
     png_problems: list[str] = []
     if not png_path.exists():
         png_problems.append("缺少 figure.png 文件")
@@ -1535,7 +1673,6 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
                         png_problems.append(
                             f"PNG 物理宽度为 {phys_w_cm:.2f} cm（{px_w} px / {dpi_x:.1f} dpi），与目标成图宽度 {width_cm} cm 不一致"
                         )
-                # Check if input PNG is stale / out-of-sync with input SVG
                 if not png_problems and dpi_info and dpi_info[0] > 0:
                     in_arr = np.array(im.convert("RGB"), dtype=np.int16)
                     patched_orig = orig_svg_text.replace("<svg ", '<svg stroke-linejoin="round" ', 1)
@@ -1550,9 +1687,8 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
         except Exception as exc:
             png_problems.append(f"输入 PNG 无法读取或已损坏：{exc}")
 
-    out_png_path = out_dir / "figure.png"
     target_dpi = 600
-    export_png_from_svg(fixed_svg_text, out_png_path, dpi=target_dpi)
+    export_png_from_svg(fixed_svg_text, out_dir / "figure.png", dpi=target_dpi)
 
     if png_problems:
         add_issue(
@@ -1561,8 +1697,7 @@ def audit_and_fix(pkg_dir: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str
             f"从修复后的 figure.svg 以 {target_dpi} dpi 重新导出 figure.png 并写入正确 dpi 元数据",
         )
 
-    out_issues_path = out_dir / "issues.json"
-    out_issues_path.write_text(json.dumps(issues, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    (out_dir / "issues.json").write_text(json.dumps(issues, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return issues
 
 

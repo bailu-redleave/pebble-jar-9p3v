@@ -249,5 +249,26 @@ class TestFixFigure(unittest.TestCase):
             self.assertEqual(issues2, [], msg=f"Second pass should report 0 issues, got {issues2}")
 
 
+    def test_matplotlib_mathtext_zero_phantom_spaces(self):
+        """Real matplotlib out-of-DOM-order mathtext <tspan> must parse cleanly with zero false positives."""
+        mpl_svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="235pt" height="100pt" viewBox="0 0 235 100">'
+            '<g id="name-1"><g style="fill: #2ca02c" transform="translate(182.4 37.9)"><text>'
+            '<tspan x="0" y="-0.90625" style="font-size: 7px; font-family: \'Arial\'; fill: #2ca02c">C</tspan>'
+            '<tspan x="5.055" y="-0.90625" style="font-size: 7px; font-family: \'Arial\'; fill: #2ca02c">o</tspan>'
+            '<tspan x="12.324" y="-0.90625" style="font-size: 7px; font-family: \'Arial\'; fill: #2ca02c">S</tspan>'
+            '<tspan x="9.015" y="0.14375" style="font-size: 4.9px; font-family: \'DejaVu Sans\'; fill: #2ca02c">9</tspan>'
+            '<tspan x="17.060" y="0.14375" style="font-size: 4.9px; font-family: \'DejaVu Sans\'; fill: #2ca02c">8</tspan>'
+            '</text></g></g></svg>'
+        )
+        root = etree.fromstring(mpl_svg.encode("utf-8"))
+        g_el = root[0]
+        inf = ff.inspect_group_text_direct_xml(235.0, 100.0, g_el, None)
+        self.assertEqual(inf["text_ascii"], "Co9S8")
+        self.assertEqual(inf["sub_mask"], ff.expected_sub_mask("Co9S8"))
+        self.assertEqual(inf["color"], "#2ca02c")
+        self.assertAlmostEqual(inf["base_size"], 7.0, places=2)
+
+
 if __name__ == "__main__":
     unittest.main()
